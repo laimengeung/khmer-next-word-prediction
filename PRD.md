@@ -54,15 +54,15 @@ Raw Khmer Wikipedia text
         │
         ▼
   ┌─────────────────┐      ┌──────────────────────────┐
-  │  LSTM Model      │      │ (Stretch) Fine-tuned      │
-  │  (core)          │      │ Transformer (XLM-R-base)  │
+  │  LSTM Model     │      │ (Stretch) Fine-tuned     │
+  │  (core)         │      │ Transformer (XLM-R-base) │
   └─────────────────┘      └──────────────────────────┘
         │                              │
         └──────────────┬───────────────┘
-                        ▼
+                       ▼
               Evaluation (perplexity, top-k accuracy)
-                        │
-                        ▼
+                       │
+                       ▼
               Demo Interface (Gradio/Streamlit)
 ```
 
@@ -91,7 +91,7 @@ Raw Khmer Wikipedia text
 
 | Metric | Target |
 |--------|--------|
-| Perplexity (LSTM, held-out validation) | Lower than a naive unigram-frequency baseline (establish baseline number during Phase 4) |
+| Baseline comparison (held-out test) | Report LSTM perplexity and top-k accuracy against unigram, bigram, and trigram baselines using the same vocabulary and split |
 | Top-3 accuracy | ≥ 25–30% |
 | Top-5 accuracy | ≥ 35–40% |
 | Segmentation precision/recall vs. khPOS | ≥ 90% (in line with published tool benchmarks) |
