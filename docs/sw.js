@@ -1,11 +1,11 @@
-// Offline support: saves the page, the ONNX runtime and the model on first visit.
+// Offline support: saves the page and the ONNX runtime on first visit, and each model the first time it is picked.
 // Bump VERSION after uploading a new model to Hugging Face, or phones keep using the saved one.
-const VERSION = "v1";
+const VERSION = "v2";
 const MODEL_REPO = "https://huggingface.co/laimengeung/khmer-lstm-nextword/resolve/main/";
 const ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
 const PRECACHE = ["./", "manifest.json", "icon-192.png", "icon-512.png",
   ORT + "ort.min.js", ORT + "ort-wasm-simd-threaded.mjs", ORT + "ort-wasm-simd-threaded.wasm",
-  MODEL_REPO + "model.onnx", MODEL_REPO + "vocab.json"];
+  MODEL_REPO + "vocab.json"];
 
 self.addEventListener("install", e => e.waitUntil(
   caches.open(VERSION).then(c => c.addAll(PRECACHE)).then(() => self.skipWaiting())));

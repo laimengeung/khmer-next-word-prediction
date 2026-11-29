@@ -24,25 +24,45 @@
                 padding:10px 4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
   #bar button.done { color:var(--accent); }
   #bar button:active { background:var(--chip); }
+  select { margin-bottom:12px; padding:8px 10px; border:0; border-radius:10px; background:var(--card); color:var(--text); font:inherit; font-size:15px; }
+  details { margin-top:8px; background:var(--card); border-radius:10px; padding:10px 12px; }
+  summary { cursor:pointer; font-size:15px; }
+  #topnote { margin:6px 0 4px; color:var(--muted); font-size:13px; }
+  #top { list-style:none; margin:0; padding:0; }
+  #top li { display:grid; grid-template-columns:minmax(0, 1fr) 2fr 3.5em; gap:8px; align-items:center; padding:3px 0; font-size:17px; }
+  #top .w { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #top .track { height:8px; border-radius:4px; background:var(--chip); overflow:hidden; }
+  #top .fill { display:block; height:100%; background:var(--accent); }
+  #top .p { text-align:right; color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
   #status { margin-top:10px; color:var(--muted); font-size:13px; min-height:1.5em; }
 </style>
 </head>
 <body>
 <main>
   <h1>Khmer Autocomplete</h1>
-  <p class="sub">LSTM next-word model running on this device. Tap a suggestion to insert it.</p>
+  <p class="sub">Next-word suggestions for Khmer. Both models run on this device. Tap a suggestion to insert it.</p>
+  <select id="model" aria-label="Model">
+    <option value="lstm">LSTM</option>
+    <option value="trigram">Trigram</option>
+  </select>
   <textarea id="box" placeholder="ខ្ញុំចង់ទៅ..." disabled></textarea>
   <div id="bar" aria-live="polite"></div>
+  <details>
+    <summary>Top 10 predictions</summary>
+    <p id="topnote"></p>
+    <ol id="top"></ol>
+  </details>
   <div id="status">Loading model…</div>
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
 <script>
-const N_CHIPS = 3, MAX_CONTEXT = 64, ZWSP = "​";
-// model + vocab live on Hugging Face (export with export_web.py, then upload both files together)
+const N_CHIPS = 3, MAX_CONTEXT = 64, ZWSP = "​", ALPHA = 10;   // ALPHA: NGramBaseline's smoothing
+// model files + vocab live on Hugging Face (export with export_web.ipynb, then upload them together)
 const MODEL_REPO = "https://huggingface.co/laimengeung/khmer-lstm-nextword/resolve/main/";
 const box = document.getElementById("box"), bar = document.getElementById("bar"), statusEl = document.getElementById("status");
-let session, itos, stoi, blocked, maxLen;
+const picker = document.getElementById("model"), topList = document.getElementById("top"), topNote = document.getElementById("topnote");
+let model, itos, stoi, blocked, maxLen;
 
 // --- text pipeline: mirrors clean_text / segment_sentence in streamlit_app.py ---
 // shortcut: greedy longest-match over the model vocab instead of khmer-nltk's CRF, so splits can differ from training;
@@ -83,20 +103,61 @@ function segment(sentence) {
   return KHMER_CHAR.test(chunk) ? toks : [];
 }
 
-// returns { prev: ids of finished sentences, cur: tokens of the sentence being typed }
+// returns { prev: words of finished sentences, each closed by <eos>; cur: words of the sentence being typed }
 function encode(text) {
   const sents = text.split(SENT_SPLIT), ended = ENDS_SENT.test(text);
-  const done = ended ? sents : sents.slice(0, -1), prev = [stoi.get("<eos>")];
-  for (const s of done) { const t = segment(s); if (t.length) prev.push(...t.map(id), stoi.get("<eos>")); }
+  const done = ended ? sents : sents.slice(0, -1), prev = ["<eos>"];
+  for (const s of done) { const t = segment(s); if (t.length) prev.push(...t, "<eos>"); }
   return { prev, cur: ended ? [] : segment(sents.at(-1)) };
 }
 const id = w => stoi.get(w) ?? stoi.get("<unk>");
 
-// --- model ---
-async function scores(ids) {
-  ids = ids.slice(-MAX_CONTEXT);
-  const t = new ort.Tensor("int64", BigInt64Array.from(ids, BigInt), [1, ids.length]);
-  const logits = (await session.run({ ids: t })).logits.data;
+// --- models: each one maps context words to next-word logits over the vocab ---
+async function loadLSTM() {
+  const session = await ort.InferenceSession.create(MODEL_REPO + "lstm.onnx", { executionProviders: ["wasm"] });
+  return async words => {
+    const ids = words.slice(-MAX_CONTEXT).map(id);
+    const t = new ort.Tensor("int64", BigInt64Array.from(ids, BigInt), [1, ids.length]);
+    return (await session.run({ ids: t })).logits.data;
+  };
+}
+
+// trigram.bin layout: see export_web.ipynb section 3. Same smoothing as NGramBaseline.
+async function loadTrigram() {
+  const a = new Uint32Array(await fetch(MODEL_REPO + "trigram.bin").then(r => r.arrayBuffer()));
+  const [V, nBi, nCtx, nTri] = a;
+  let pos = 4;
+  const take = n => a.subarray(pos, pos += n);
+  const uniC = take(V), biTotal = take(V), biOff = take(V + 1), biWord = take(nBi), biCount = take(nBi);
+  const triKey = take(nCtx), triTotal = take(nCtx), triOff = take(nCtx + 1), triWord = take(nTri), triCount = take(nTri);
+  if (pos !== a.length || V !== itos.length) throw new Error("trigram.bin does not match vocab.json");
+  const uni = Float64Array.from(uniC, c => c + 1);
+  uni[stoi.get("<pad>")] = 0;
+  const total = uni.reduce((s, x) => s + x, 0);
+  uni.forEach((x, i) => uni[i] = x / total);
+
+  const find = key => {                          // binary search in the sorted context keys
+    let lo = 0, hi = triKey.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (triKey[mid] < key) lo = mid + 1; else hi = mid; }
+    return triKey[lo] === key ? lo : -1;
+  };
+  return async words => {
+    const ids = words.slice(-2).map(id), b = ids.at(-1), p = new Float64Array(V);
+    let d = biTotal[b] + ALPHA;
+    for (let w = 0; w < V; w++) p[w] = ALPHA * uni[w] / d;
+    for (let j = biOff[b]; j < biOff[b + 1]; j++) p[biWord[j]] += biCount[j] / d;
+    const i = ids.length > 1 ? find(ids[0] * V + b) : -1;
+    if (i >= 0) {
+      d = triTotal[i] + ALPHA;
+      for (let w = 0; w < V; w++) p[w] = ALPHA * p[w] / d;
+      for (let j = triOff[i]; j < triOff[i + 1]; j++) p[triWord[j]] += triCount[j] / d;
+    }
+    return Float32Array.from(p, Math.log);
+  };
+}
+
+async function scores(words) {
+  const logits = await model(words);
   for (const b of blocked) logits[b] = -Infinity;
   return logits;
 }
@@ -106,26 +167,50 @@ const topK = (logits, k, keep = () => true) =>
 // --- suggestions ---
 let runId = 0;
 async function update() {
+  if (!model) return;
   const my = ++runId, text = box.value;
   const { prev, cur } = encode(text);
   const typingWord = cur.length && !/[\s​]$/.test(text);
-  let chips = [];
+  let chips = [], dist;                     // dist: the prediction behind the first suggestion, for the top-10 list
 
   if (typingWord) {
     // the word being typed may span the last 1-3 segments ("កម្ព" -> "ក" + "ម្ព"); use the longest one that has completions
     for (let n = Math.min(3, cur.length); n >= 1 && !chips.length; n--) {
-      const partial = cur.slice(-n).join("");
-      const ctx = [...prev, ...cur.slice(0, -n).map(id)];
-      const words = topK(await scores(ctx), N_CHIPS, w => w.length > partial.length && w.startsWith(partial));
-      chips = words.map(w => ({ word: w, replace: partial }));
+      const partial = cur.slice(-n).join(""), logits = await scores([...prev, ...cur.slice(0, -n)]);
+      const keep = w => w.length > partial.length && w.startsWith(partial);
+      chips = topK(logits, N_CHIPS, keep).map(w => ({ word: w, replace: partial }));
+      if (chips.length) dist = { logits, keep, note: `Words starting with “${partial}”` };
     }
   }
   if (chips.length < N_CHIPS && (!typingWord || stoi.has(cur.at(-1)))) {   // fill with next-word predictions
-    const next = topK(await scores([...prev, ...cur.map(id)]), N_CHIPS, w => !chips.some(c => c.word === w));
+    const logits = await scores([...prev, ...cur]);
+    const next = topK(logits, N_CHIPS, w => !chips.some(c => c.word === w));
     chips.push(...next.slice(0, N_CHIPS - chips.length).map(w => ({ word: w, replace: "" })));
+    dist ??= { logits, keep: () => true, note: cur.length ? "Next word" : "Sentence-initial words" };
   }
-  if (my !== runId) return;                // a newer keystroke already started
+  if (my !== runId) return;                // a newer keystroke or a model switch already started
   render(chips);
+  renderTop(dist);
+}
+
+// like streamlit_app.py: softmax over the whole vocab, with the blocked tokens at 0
+function renderTop(dist) {
+  if (!dist) { topList.replaceChildren(); topNote.textContent = ""; return; }
+  const { logits, keep, note } = dist;
+  let max = -Infinity, sum = 0;
+  for (const l of logits) if (l > max) max = l;
+  for (const l of logits) sum += Math.exp(l - max);
+  topNote.textContent = note;
+  const words = topK(logits, 10, keep), prob = w => Math.exp(logits[stoi.get(w)] - max) / sum;
+  const pTop = words.length ? prob(words[0]) : 1;   // bars are relative to the best word, so small probabilities stay visible
+  topList.replaceChildren(...words.map(w => {
+    const p = prob(w), li = document.createElement("li");
+    li.innerHTML = '<span class="w"></span><span class="track"><span class="fill"></span></span><span class="p"></span>';
+    li.querySelector(".w").textContent = w;
+    li.querySelector(".fill").style.width = `${(p / pTop * 100).toFixed(1)}%`;
+    li.querySelector(".p").textContent = p < 0.0005 ? "<0.1%" : `${(p * 100).toFixed(1)}%`;
+    return li;
+  }));
 }
 
 function render(chips) {
@@ -142,23 +227,41 @@ function render(chips) {
   }));
 }
 
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});  // offline support
+if ("serviceWorker" in navigator) {                                    // offline support
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+  // a new sw.js VERSION took over from an older one: reload, or the old saved vocab.json gets paired with the new model
+  if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener("controllerchange", () => location.reload());
+}
+
+// each model is downloaded only when it is first picked
+const loaders = { lstm: loadLSTM, trigram: loadTrigram }, loading = {};
+async function pick(name) {
+  model = undefined; runId++; bar.replaceChildren(); renderTop();
+  statusEl.textContent = "Loading model…";
+  try {
+    const m = await (loading[name] ??= loaders[name]());
+    if (picker.value !== name) return;           // switched again while this one loaded
+    model = m;
+    statusEl.textContent = `Ready · ${picker.selectedOptions[0].text} · ${itos.length.toLocaleString()} words`;
+    update();
+  } catch (e) {
+    delete loading[name];
+    if (picker.value === name) statusEl.textContent = "Could not load the model: " + e.message;
+  }
+}
 
 (async () => {
   try {
     ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
-    [itos, session] = await Promise.all([
-      fetch(MODEL_REPO + "vocab.json").then(r => r.json()),
-      ort.InferenceSession.create(MODEL_REPO + "model.onnx", { executionProviders: ["wasm"] }),
-    ]);
+    itos = await fetch(MODEL_REPO + "vocab.json").then(r => r.json());
     stoi = new Map(itos.map((w, i) => [w, i]));
     blocked = ["<pad>", "<unk>", "<eos>", "<num>"].map(w => stoi.get(w)).filter(i => i !== undefined);
     maxLen = Math.max(...itos.map(w => w.length));
     box.disabled = false; box.addEventListener("input", update);
-    statusEl.textContent = `Ready · ${itos.length.toLocaleString()} words`;
-    update();
+    picker.addEventListener("change", () => pick(picker.value));
+    pick(picker.value);
   } catch (e) {
-    statusEl.textContent = "Could not load the model: " + e.message;
+    statusEl.textContent = "Could not load the vocabulary: " + e.message;
   }
 })();
 </script>
