@@ -19,7 +19,7 @@ The notebooks are written for **Google Colab with a GPU** (Runtime → Change ru
    - It installs its own packages and downloads Khmer Wikipedia (`wikimedia/wikipedia`, `20231101.km`) from Hugging Face.
    - It also downloads the khPOS corpus from GitHub to score the segmentation.
    - Every setting is in the `Config` dataclass in section 0. For example, `max_articles` sets how many articles to use (default: all), and `extra_docs` adds FineWeb-2 Khmer text to the training split.
-   - Output: `MyDrive/khmer-autocomplete/checkpoints_<tag>/main/best.pt` and a segmentation cache, `segmented_<tag>.jsonl`.
+   - Output: `MyDrive/khmer-autocomplete/lstm/checkpoints_<tag>/main/best.pt`, `lstm/test_results_<tag>.json`, and a segmentation cache, `data/segmented_<tag>.jsonl`.
 2. Open `notebooks/finetune_xlmr.ipynb` in Colab, with the same Google account, and run all cells.
    - It loads the LSTM checkpoint and segmentation cache from step 1, then rebuilds the same split and vocabulary.
    - Set `lstm_run_tag` in `XLMRConfig` to match the LSTM run. The default is `nall`, which means all articles and no extra text.
